@@ -66,6 +66,12 @@ pub const SUMMARY_SPAN: Duration = Duration::from_secs(1);
 /// The commits a line named so far: each line's command buffer is `#n`, its commit's number.
 static COMMITS: AtomicU64 = AtomicU64::new(0);
 
+/// The commits that get an info line before they run ([`commit`]): the first of the process.
+const FIRST_COMMITS: u64 = 16;
+
+/// The commits [`commit`] has numbered for that line, counting up to [`FIRST_COMMITS`] and past.
+static NAMED: AtomicU64 = AtomicU64::new(0);
+
 /// The command buffers completed since the summary's first, of each queue.
 static SUMMARY: Mutex<Summary> = Mutex::new(Summary::new());
 
@@ -196,6 +202,19 @@ pub fn encoder_call<T>(sel: &str, pipeline: &AtomicU64, call: impl FnOnce() -> T
 /// [`LATE_COMPLETION`] or more after the commit began. A handler the runtime refuses (the command buffer was committed
 /// already, which the commit then refuses too) is no line.
 pub fn commit<T>(cb: &rt::CommandBuffer, commit: impl FnOnce() -> T) -> T {
+    // The process's first commits each get an info line before the runtime's commit runs, so that
+    // a process the host kills in one leaves the line of that commit as its last (the lines of
+    // this module's debug switch, below, are written after the work and only when it is on).
+    if NAMED.load(Ordering::Relaxed) < FIRST_COMMITS {
+        let named = NAMED.fetch_add(1, Ordering::Relaxed);
+        if named < FIRST_COMMITS {
+            log::info!(
+                "commit {}: a command buffer of queue {:?} goes to the runtime",
+                named + 1,
+                cb.command_queue().label().unwrap_or_default()
+            );
+        }
+    }
     let traced = trace::on();
     if !on() && !traced {
         return commit();
@@ -613,6 +632,14 @@ mod tests {
         assert!(
             late.starts_with("command buffer #1 of queue \"reims-vgpu.timing-test\" completed "),
             "{late}"
+        );
+        // The process's first commit also wrote its info line, before the runtime's commit ran.
+        let lines: Vec<String> = seen.lock().clone();
+        assert!(
+            lines.iter().any(|l| l
+                == "commit 1: a command buffer of queue \"reims-vgpu.timing-test\" goes to the \
+                    runtime"),
+            "{lines:?}"
         );
     }
 
